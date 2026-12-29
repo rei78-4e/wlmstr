@@ -21,12 +21,13 @@
         default =
           let
             # bb.edn の :deps は --classpath 指定時に読まれないので jar を直接渡す
+            version = builtins.head(builtins.match ".*:wlmstr/version \"([^\"]+)\".*" (builtins.readFile ./bb.edn));
             camel-snake-kebab = pkgs.fetchurl {
               url = "https://repo.clojars.org/camel-snake-kebab/camel-snake-kebab/0.4.3/camel-snake-kebab-0.4.3.jar";
               hash = "sha256-gZHzNXdjENeFekCtMyVL5mrbNjgGsYE22IQxlpI6wsg=";
             };
           in
-          pkgs.runCommand "wlmstr"
+          pkgs.runCommand "wlmstr-${version}"
             {
               nativeBuildInputs = [ pkgs.makeWrapper ];
               meta.mainProgram = "wlmstr";
@@ -34,8 +35,9 @@
             ''
               mkdir -p $out/share/wlmstr
               cp -r ${./src} $out/share/wlmstr/src
+              cp ${./bb.edn} $out/share/wlmstr/bb.edn
               makeWrapper ${pkgs.babashka-unwrapped}/bin/bb $out/bin/wlmstr \
-                --add-flags "--classpath $out/share/wlmstr/src:${camel-snake-kebab} -m wlmstr.core"
+                --add-flags "--config $out/share/wlmstr/bb.edn --classpath $out/share/wlmstr/src:${camel-snake-kebab} -m wlmstr.core"
             '';
       });
       devShells = forAllSystems (pkgs: {

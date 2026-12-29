@@ -50,7 +50,7 @@
     (when (nil? (:dir-path status))
       (throw (ex-info (str "status is not set; run `wlmstr set --dir DIR` first\n"
                            "status file: " (status-file-path))
-                      {:babashka/exit 1}))
+                      {:babashka/exit 1})))
     status))
 
 (defn write-status

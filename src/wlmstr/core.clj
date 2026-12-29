@@ -9,28 +9,68 @@
    [clojure.java.io :as io]
    [camel-snake-kebab.core :as csk]))
 
-(defn find-papers [dir]
-  (let [exts #{"avif" "jpg" "jpeg" "jxl" "png" "gif" "pnm" "pbm" "pgm" "ppm"
-               "pam" "tga" "tif" "tiff" "webp" "bmp" "ff" "svg"}]
-    (->> (fs/glob dir "**" {:follow-links true})
-         (filter fs/regular-file?)
-         (filter #(some-> (fs/extension %) str/lower-case exts))
-         (map str)
-         (sort))))
+(defn- underscore-path?
+  "True when any path component below `dir` starts with `_`."
+  [dir path]
+  (some #(str/starts-with? (str %) "_")
+        (fs/components (fs/relativize (fs/absolutize dir) (fs/absolutize path)))))
+
+(defn find-papers
+  ([dir] (find-papers dir {}))
+  ([dir {:keys [all?]}]
+   (let [exts #{"avif" "jpg" "jpeg" "jxl" "png" "gif" "pnm" "pbm" "pgm" "ppm"
+                "pam" "tga" "tif" "tiff" "webp" "bmp" "ff" "svg"}]
+     (->> (fs/glob dir "**" {:follow-links true})
+          (filter fs/regular-file?)
+          (filter #(some-> (fs/extension %) str/lower-case exts))
+          (remove #(and (not all?) (underscore-path? dir %)))
+          (map str)
+          (sort)))))
 
 (defn status-file-path []
   (fs/path (or (System/getenv "XDG_DATA_HOME")
                (fs/path (System/getProperty "user.home") ".local" "share"))
            "wlmstr" "data.json"))
 
-(defn load-status
-  ([] (load-status (status-file-path)))
-  ([path] (json/parse-string (slurp (fs/file path)) csk/->kebab-case-keyword)))
+(def status-keys [:dir-path :paper-path])
 
-(defn write-status [data]
-  (with-open [w (io/writer (fs/file (status-file-path)))]
-    (json/generate-stream data w {:key-fn csk/->camelCaseString
-                                  :pretty true})))
+(defn load-status
+  "Reads the status file. Both `snake_case` (written by the Rust version) and
+  `camelCase` keys are accepted, and unknown keys such as the legacy `mode`
+  are dropped so they are not written back. Returns an empty map when the
+  file does not exist yet, so that `set` can create it."
+  ([] (load-status (status-file-path)))
+  ([path] (if (fs/exists? path)
+            (-> (json/parse-string (slurp (fs/file path)) csk/->kebab-case-keyword)
+                (select-keys status-keys))
+            {})))
+
+(defn load-status! []
+  (let [status (load-status)]
+    (when (nil? (:dir-path status))
+      (throw (ex-info (str "status is not set; run `wlmstr set --dir DIR` first\n"
+                           "status file: " (status-file-path))
+                      {})))
+    status))
+
+(defn write-status
+  "Writes the status file atomically: the JSON is generated into a temporary
+  file in the same directory and then moved over the target, so a failure
+  while serializing cannot leave a truncated data.json behind."
+  [data]
+  (let [target (fs/file (status-file-path))
+        dir (fs/parent target)]
+    (fs/create-dirs dir)
+    (let [tmp (fs/create-temp-file {:dir dir :prefix ".data" :suffix ".json"})]
+      (try
+        (with-open [w (io/writer (fs/file tmp))]
+          (json/generate-stream (select-keys data status-keys) w
+                                {:key-fn csk/->snake_case_string
+                                 :pretty true}))
+        (fs/move tmp target {:replace-existing true :atomic-move true})
+        (catch Throwable t
+          (fs/delete-if-exists tmp)
+          (throw t))))))
 
 (defn next-paper-path [list current direction]
   (case (str/lower-case (or direction "seq"))
@@ -42,17 +82,41 @@
 (defn change-paper [path]
   (shell "awww img --transition-type wave --transition-duration 0.5" path))
 
-(defn next-paper [{:keys [args]}]
-  (let [status (load-status)
-        papers (find-papers (:dir-path status))
+(def next-flags
+  {"--print" :print, "-print" :print
+   "--all"   :all,   "-all"   :all})
+
+(defn parse-next-args
+  "Splits the raw argument vector of `next` into flags and positional
+  arguments. Parsing is done here instead of with babashka.cli because cli
+  stops parsing options at the first positional argument and treats
+  `-all` as the short flags `-a` and `-l`."
+  [args]
+  (reduce
+   (fn [{:keys [flags positional] :as acc} arg]
+     (if (str/starts-with? arg "-")
+       (if-let [flag (next-flags arg)]
+         (update acc :flags conj flag)
+         (throw (ex-info (str "unknown option: " arg) {})))
+       (update acc :positional conj arg)))
+   {:flags #{} :positional []}
+   args))
+
+(defn next-paper [args]
+  (let [{:keys [flags positional]} (parse-next-args args)
+        status (load-status!)
+        papers (find-papers (:dir-path status) {:all? (contains? flags :all)})
         current (:paper-path status)
-        direction (first args)
+        direction (first positional)
         next-path (next-paper-path papers current direction)]
-    (change-paper next-path)
+    ;; --print only advances the saved state and prints the path, as in the
+    ;; Rust version (used as: swaybg -i "$(wlmstr next --print)").
+    (when-not (contains? flags :print)
+      (change-paper next-path))
     (write-status (assoc status :paper-path next-path))
     next-path))
 
-(defn status [_] (load-status))
+(defn status [_] (load-status!))
 
 (defn set-status [{:keys [opts]}]
   (let [{:keys [dir new-path]} opts]
@@ -69,14 +133,18 @@
     (:wlmstr/version config)))
 
 (defn help [_]
-  "usage: next [seq|pre|rnd] | set --dir DIR --new-path FILE | status | version")
+  "usage: next [seq|pre|rnd] [--print] [-all] | set --dir DIR --new-path FILE | status | version
+  -all: include images under paths that start with `_`")
 
 (defn -main [& args]
   (println
-   (cli/dispatch
-    [{:cmds ["next"]    :fn next-paper}
-     {:cmds ["status"]  :fn status}
-     {:cmds ["set"]     :fn set-status}
-     {:cmds ["version"] :fn version}
-     {:cmds ["help"]    :fn help}]
-    args)))
+   (if (= "next" (first args))
+     ;; `next` parses its own flags so that `-all`/`--print` work in any
+     ;; position (see parse-next-args).
+     (next-paper (rest args))
+     (cli/dispatch
+      [{:cmds ["status"]  :fn status}
+       {:cmds ["set"]     :fn set-status}
+       {:cmds ["version"] :fn version}
+       {:cmds ["help"]    :fn help}]
+      args))))
